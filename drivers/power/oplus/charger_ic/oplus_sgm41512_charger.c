@@ -44,8 +44,6 @@
 #include "../voocphy/oplus_voocphy.h"
 #include <linux/rtc.h>
 #include <linux/iio/consumer.h>
-#include <linux/iio/iio.h>
-#include <dt-bindings/iio/mt635x-auxadc.h>
 #ifdef CONFIG_OPLUS_PD_EXT_SUPPORT
 #include "../pd_ext/inc/tcpci.h"
 #include "../pd_ext/inc/tcpm.h"
@@ -140,7 +138,6 @@ struct chip_sgm41512 {
 	int	charger_enable_gpio;
 	struct	notifier_block pd_nb;
 	struct	tcpc_device *tcpc;
-	int	pd_type;
 	struct	power_supply *psy;
 	struct	power_supply_desc psy_desc;
 };
@@ -148,10 +145,7 @@ struct chip_sgm41512 {
 enum power_supply_type charger_type_sgm = POWER_SUPPLY_TYPE_UNKNOWN;
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
-static int vcdt_match_iio(struct device *dev, void *data)
-{
-	return dev_name(dev) && strncmp(dev_name(dev), "iio:device", 10) == 0;
-}
+extern signed int battery_meter_get_charger_voltage(void);
 
 static int battery_get_vbus(void)
 {
@@ -164,28 +158,17 @@ static int battery_get_vbus(void)
 		if (ret < 0)
 			pr_err("[%s]read fail,ret=%d\n", __func__, ret);
 	} else {
-		struct device *pdev = bus_find_device_by_name(&platform_bus_type, NULL, "mt635x-auxadc");
+		struct power_supply *chrdet_psy = power_supply_get_by_name("mtk_charger_type");
+		union power_supply_propval prop = {0};
 
-		if (pdev) {
-			struct device *iio_dev_d = device_find_child(pdev, NULL, vcdt_match_iio);
-
-			if (iio_dev_d) {
-				struct iio_dev *indio_dev = dev_to_iio_dev(iio_dev_d);
-				int i, val2 = 0;
-
-				for (i = 0; i < indio_dev->num_channels; i++) {
-					if (indio_dev->channels[i].channel == AUXADC_VCDT) {
-						ret = indio_dev->info->read_raw(indio_dev,
-							&indio_dev->channels[i], &val, &val2,
-							IIO_CHAN_INFO_PROCESSED);
-						if (ret >= 0)
-							val = val * 10;
-						break;
-					}
-				}
-				put_device(iio_dev_d);
-			}
-			put_device(pdev);
+		if (!IS_ERR_OR_NULL(chrdet_psy)) {
+			ret = power_supply_get_property(chrdet_psy,
+				POWER_SUPPLY_PROP_VOLTAGE_NOW, &prop);
+			if (ret == 0)
+				val = prop.intval;
+			power_supply_put(chrdet_psy);
+		} else {
+			val = battery_meter_get_charger_voltage();
 		}
 	}
 
@@ -491,7 +474,11 @@ static int sgm41512_input_current_limit_write(int value)
 	}
 
 	pr_err("usb input max current limit=%d setting %02x\n", value, i);
-	aicl_point_temp = chip->sw_aicl_point;
+	chg_vol = battery_get_vbus();
+	if (chg_vol > 7600)
+		aicl_point_temp = 7600;
+	else
+		aicl_point_temp = chip->sw_aicl_point;
 
 	if (value < 300) {
 		j = 0;
@@ -505,7 +492,7 @@ static int sgm41512_input_current_limit_write(int value)
 	rc = sgm41512_config_interface(chip, REG00_SGM41512_ADDRESS, REG00_SGM41512_INPUT_CURRENT_LIMIT_500MA, REG00_SGM41512_INPUT_CURRENT_LIMIT_MASK);
 	msleep(90);
 	chg_vol = battery_get_vbus();
-	if (chg_vol < aicl_point_temp) {
+	if (chg_vol > 0 && chg_vol < aicl_point_temp) {
 		j = 2;
 		goto aicl_pre_step;
 	} else if (value < 900)
@@ -515,7 +502,7 @@ static int sgm41512_input_current_limit_write(int value)
 	rc = sgm41512_config_interface(chip, REG00_SGM41512_ADDRESS, REG00_SGM41512_INPUT_CURRENT_LIMIT_900MA, REG00_SGM41512_INPUT_CURRENT_LIMIT_MASK);
 	msleep(90);
 	chg_vol = battery_get_vbus();
-	if (chg_vol < aicl_point_temp) {
+	if (chg_vol > 0 && chg_vol < aicl_point_temp) {
 		j = j - 1;
 		goto aicl_pre_step;
 	} else if (value < 1200)
@@ -525,7 +512,7 @@ static int sgm41512_input_current_limit_write(int value)
 	rc = sgm41512_config_interface(chip, REG00_SGM41512_ADDRESS, REG00_SGM41512_INPUT_CURRENT_LIMIT_1200MA, REG00_SGM41512_INPUT_CURRENT_LIMIT_MASK);
 	msleep(90);
 	chg_vol = battery_get_vbus();
-	if (chg_vol < aicl_point_temp) {
+	if (chg_vol > 0 && chg_vol < aicl_point_temp) {
 		j = j - 1;
 		goto aicl_pre_step;
 	}
@@ -534,7 +521,7 @@ static int sgm41512_input_current_limit_write(int value)
 	rc = sgm41512_config_interface(chip, REG00_SGM41512_ADDRESS, REG00_SGM41512_INPUT_CURRENT_LIMIT_1500MA, REG00_SGM41512_INPUT_CURRENT_LIMIT_MASK);
 	msleep(90);
 	chg_vol = battery_get_vbus();
-	if (chg_vol < aicl_point_temp) {
+	if (chg_vol > 0 && chg_vol < aicl_point_temp) {
 		j = j - 2; /* We DO NOT use 1.2A here */
 		goto aicl_pre_step;
 	} else if (value < 1500) {
@@ -554,7 +541,7 @@ static int sgm41512_input_current_limit_write(int value)
 	}
 	chg_vol = chg_vol_avg(chg_vol_all);
 
-	if (chg_vol < aicl_point_temp) {
+	if (chg_vol > 0 && chg_vol < aicl_point_temp) {
 		j = j - 1;
 		goto aicl_pre_step;
 	} else if (value < 3000)
@@ -564,7 +551,7 @@ static int sgm41512_input_current_limit_write(int value)
 	rc = sgm41512_config_interface(chip, REG00_SGM41512_ADDRESS, REG00_SGM41512_INPUT_CURRENT_LIMIT_3000MA, REG00_SGM41512_INPUT_CURRENT_LIMIT_MASK);
 	msleep(90);
 	chg_vol = battery_get_vbus();
-	if (chg_vol < aicl_point_temp) {
+	if (chg_vol > 0 && chg_vol < aicl_point_temp) {
 		j = j - 1;
 		goto aicl_pre_step;
 	} else if (value >= 3000)
@@ -739,10 +726,18 @@ static void sgm41512_set_aicl_point(int vbatt)
 		chip->hw_aicl_point = 4500;
 		chip->sw_aicl_point = 4550;
 		sgm41512_set_vindpm_vol(chip->hw_aicl_point);
+
+	sgm41512_config_interface(chip, REG06_SGM41512_ADDRESS,
+				  REG06_SGM41512_OVP_14V,
+				  REG06_SGM41512_OVP_MASK);
 	} else if (chip->hw_aicl_point == 4500 && vbatt <= 4100) {
 		chip->hw_aicl_point = 4400;
 		chip->sw_aicl_point = 4500;
 		sgm41512_set_vindpm_vol(chip->hw_aicl_point);
+
+	sgm41512_config_interface(chip, REG06_SGM41512_ADDRESS,
+				  REG06_SGM41512_OVP_14V,
+				  REG06_SGM41512_OVP_MASK);
 	}
 }
 
@@ -1058,17 +1053,17 @@ int sgm41512_otg_disable(void)
 	return rc;
 }
 
-int oplus_sgm41512_get_pd_type(void);
+extern int oplus_even_pd_get_type(void);
+extern int oplus_even_pd_setup(void);
+extern bool oplus_even_is_typec_dcp(void);
 
 int oplus_sgm41512_get_charger_type(void)
 {
-	struct chip_sgm41512 *chip = charger_ic;
-
-	if (chip && chip->tcpc &&
-	    oplus_sgm41512_get_pd_type() != PD_INACTIVE &&
-	    !tcpm_is_comm_capable(chip->tcpc))
+	if ((charger_type_sgm == POWER_SUPPLY_TYPE_USB ||
+	     charger_type_sgm == POWER_SUPPLY_TYPE_UNKNOWN) &&
+	    (oplus_even_pd_get_type() != PD_INACTIVE ||
+	     oplus_even_is_typec_dcp()))
 		return POWER_SUPPLY_TYPE_USB_DCP;
-
 	return charger_type_sgm;
 }
 
@@ -1089,7 +1084,7 @@ bool oplus_sgm41512_need_to_check_ibatt(void)
 
 int oplus_sgm41512_chg_get_charger_subtype(void)
 {
-	if (oplus_sgm41512_get_pd_type() != PD_INACTIVE)
+	if (oplus_even_pd_get_type() != PD_INACTIVE)
 		return CHARGER_SUBTYPE_PD;
 	return CHARGER_SUBTYPE_DEFAULT;
 }
@@ -1268,7 +1263,7 @@ static int sgm41512_reset_charger(void)
 	if (rc < 0) {
 		pr_err("Couldn't reset REG05 rc = %d\n", rc);
 	}
-	rc = sgm41512_config_interface(chip, REG06_SGM41512_ADDRESS, 0x96, 0xFF);
+	rc = sgm41512_config_interface(chip, REG06_SGM41512_ADDRESS, 0x56, 0xFF);
 	if (rc < 0) {
 		pr_err("Couldn't reset REG06 rc = %d\n", rc);
 	}
@@ -1391,6 +1386,10 @@ static int sgm41512_hardware_init(void)
 	sgm41512_set_rechg_voltage(100);
 
 	sgm41512_set_vindpm_vol(chip->hw_aicl_point);
+
+	sgm41512_config_interface(chip, REG06_SGM41512_ADDRESS,
+				  REG06_SGM41512_OVP_14V,
+				  REG06_SGM41512_OVP_MASK);
 
 	if (get_boot_mode() == META_BOOT || get_boot_mode() == FACTORY_BOOT ||
 	    get_boot_mode() == ADVMETA_BOOT || get_boot_mode() == ATE_FACTORY_BOOT)
@@ -1558,64 +1557,19 @@ static int sgm41512_enable_shipmode(bool en)
 
 int oplus_sgm41512_get_pd_type(void)
 {
-	struct chip_sgm41512 *chip = charger_ic;
-
-	if (!chip)
-		return PD_INACTIVE;
-
-	return chip->pd_type;
+	return oplus_even_pd_get_type();
 }
 
 int oplus_sgm41512_pd_setup(void)
 {
 	struct chip_sgm41512 *chip = charger_ic;
-	struct tcpm_remote_power_cap cap;
-	int req_mv = 5000;
-	int req_ma = 2000;
-	int vbus_mv;
-	int i, ret;
 
-	if (!chip || !chip->tcpc || chip->pd_type == PD_INACTIVE)
-		return -EINVAL;
-
-	vbus_mv = battery_get_vbus();
-	if (vbus_mv > 7500) {
-		ret = tcpm_dpm_pd_request(chip->tcpc, 5000, 2000, NULL);
-		pr_err("%s: step down to 5V ret=%d\n", __func__, ret);
-		return ret;
+	if (chip) {
+		sgm41512_config_interface(chip, REG06_SGM41512_ADDRESS,
+					  REG06_SGM41512_OVP_14V,
+					  REG06_SGM41512_OVP_MASK);
 	}
-
-	memset(&cap, 0, sizeof(cap));
-	ret = tcpm_get_remote_power_cap(chip->tcpc, &cap);
-	if (ret < 0 || cap.nr == 0) {
-		pr_err("%s: get remote power cap failed (%d)\n", __func__, ret);
-		return -EINVAL;
-	}
-
-	for (i = 0; i < cap.nr; i++) {
-		if (cap.type[i] == TCPM_POWER_CAP_VAL_TYPE_FIXED &&
-		    cap.min_mv[i] <= 9000 && 9000 <= cap.max_mv[i]) {
-			req_mv = 9000;
-			req_ma = min(cap.ma[i], 2000);
-			break;
-		}
-	}
-	if (req_mv == 5000) {
-		for (i = 0; i < cap.nr; i++) {
-			if (cap.min_mv[i] <= 9000 && 9000 <= cap.max_mv[i]) {
-				req_mv = 9000;
-				req_ma = min(cap.ma[i], 2000);
-				break;
-			}
-		}
-	}
-
-	if (req_mv > 5000)
-		sgm41512_config_interface(chip, REG06_SGM41512_ADDRESS, 0x96, 0xFF);
-
-	ret = tcpm_dpm_pd_request(chip->tcpc, req_mv, req_ma, NULL);
-	pr_err("%s: request %dmV %dmA ret=%d\n", __func__, req_mv, req_ma, ret);
-	return ret;
+	return oplus_even_pd_setup();
 }
 
 int oplus_sgm41512_set_qc_config(void)
@@ -2541,7 +2495,6 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 				power_supply_changed(chip->psy);
 		} else if (noti->typec_state.old_state == TYPEC_ATTACHED_SNK
 			&& noti->typec_state.new_state == TYPEC_UNATTACHED) {
-			chip->pd_type = PD_INACTIVE;
 			oplus_sgm41512_set_hz_mode(false);
 			pr_err("USB Plug out\n");
 			if (oplus_vooc_get_fast_chg_type() == CHARGER_SUBTYPE_FASTCHG_VOOC && oplus_chg_get_wait_for_ffc_flag() != true) {
@@ -2554,22 +2507,6 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 				oplus_chg_wake_update_work();
 				pr_err("usb real remove vooc fastchg clear flag!\n");
 			}
-		}
-		break;
-	case TCP_NOTIFY_PD_STATE:
-		switch (noti->pd_state.connected) {
-		case PD_CONNECT_PE_READY_SNK:
-		case PD_CONNECT_PE_READY_SNK_PD30:
-		case PD_CONNECT_PE_READY_SNK_APDO:
-			chip->pd_type = PD_ACTIVE;
-			break;
-		case PD_CONNECT_NONE:
-		case PD_CONNECT_TYPEC_ONLY_SNK:
-		case PD_CONNECT_HARD_RESET:
-			chip->pd_type = PD_INACTIVE;
-			break;
-		default:
-			break;
 		}
 		break;
 	default:
@@ -2599,7 +2536,9 @@ static int sgm41512_driver_probe(struct i2c_client *client, const struct i2c_dev
 	chip->client = client;
 	chip->dev = &client->dev;
 	chip->chg_props.alias_name = "sgm41512_chg";
-	chip->chg_dev_name = "primary_chg";
+	if (of_property_read_string(chip->dev->of_node, "charger_name",
+					&chip->chg_dev_name) < 0)
+		chip->chg_dev_name = "primary_chg";
 	chip->pwr_gd = 0;
 	chip->before_suspend_icl = 0;
 
@@ -2623,9 +2562,11 @@ static int sgm41512_driver_probe(struct i2c_client *client, const struct i2c_dev
 	}
 	chan_vbus = devm_iio_channel_get(
 		&client->dev, "pmic_vbus_voltage");
+	if (IS_ERR(chan_vbus))
+		chan_vbus = devm_iio_channel_get(&client->dev, "pmic_vbus");
 	if (IS_ERR(chan_vbus)) {
 		ret = PTR_ERR(chan_vbus);
-		pr_err("%s: pmic_battery_temp auxadc get fail, ret=%d\n", __func__, ret);
+		pr_err("%s: pmic_vbus auxadc get fail, ret=%d\n", __func__, ret);
 	}
 #endif
 	/* Register charger device */

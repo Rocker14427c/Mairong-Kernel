@@ -121,6 +121,7 @@ config CHARGER_SC6607
         depends on MTK_CHARGER
         help
           Say Yes to enable SC6607 driver.
+          It depends on config MTK_CHARGER.
 
 config CHARGER_SY6970
         bool "Charger Driver for SY6970 Charger IC"
@@ -142,7 +143,6 @@ config CHARGER_BQ2591X
         depends on MTK_CHARGER
         help
           Say Yes to enable BQ2591X driver.
-          It depends on config MTK_CHARGER.
 
 config OPLUS_CHARGER_MTK_CHGIC
         bool "OPLUS_CHARGER_MTK_CHG_IC"

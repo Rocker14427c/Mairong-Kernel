@@ -5726,6 +5726,7 @@ static enum power_supply_property mt_ac_properties[] = {
 };
 
 static enum power_supply_property mt_usb_properties[] = {
+	POWER_SUPPLY_PROP_TYPE,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX,
@@ -6474,6 +6475,101 @@ int chg_alg_event(struct notifier_block *notifier,
 	return NOTIFY_DONE;
 }
 
+static void oplus_mtk_pd_find_caps(int *pdo_5v_ma, int *pdo_9v_ma)
+{
+	struct tcpm_remote_power_cap cap;
+	int i;
+
+	*pdo_5v_ma = 0;
+	*pdo_9v_ma = 0;
+	if (!pinfo || !pinfo->tcpc)
+		return;
+
+	memset(&cap, 0, sizeof(cap));
+	if (tcpm_get_remote_power_cap(pinfo->tcpc, &cap) != TCPM_SUCCESS)
+		return;
+
+	for (i = 0; i < cap.nr && i < PDO_MAX_NR; i++) {
+		if (cap.type[i] != TCPM_POWER_CAP_VAL_TYPE_FIXED)
+			continue;
+		if (cap.min_mv[i] <= 5000 && cap.max_mv[i] >= 5000) {
+			int ma = min(cap.ma[i], 2000);
+			if (ma > *pdo_5v_ma)
+				*pdo_5v_ma = ma;
+		} else if (cap.min_mv[i] <= 9000 && cap.max_mv[i] >= 9000) {
+			int ma = min(cap.ma[i], 2000);
+			if (ma > *pdo_9v_ma)
+				*pdo_9v_ma = ma;
+		}
+	}
+}
+
+int oplus_even_pd_get_type(void)
+{
+	int pdo_5v_ma = 0, pdo_9v_ma = 0;
+
+	if (!pinfo || !pinfo->tcpc)
+		return PD_INACTIVE;
+
+	if (pinfo->pd_type != MTK_PD_CONNECT_PE_READY_SNK &&
+	    pinfo->pd_type != MTK_PD_CONNECT_PE_READY_SNK_PD30 &&
+	    pinfo->pd_type != MTK_PD_CONNECT_PE_READY_SNK_APDO)
+		return PD_INACTIVE;
+
+	oplus_mtk_pd_find_caps(&pdo_5v_ma, &pdo_9v_ma);
+	if (pdo_9v_ma > 0 || pdo_5v_ma >= 1500)
+		return PD_ACTIVE;
+
+	return PD_INACTIVE;
+}
+EXPORT_SYMBOL(oplus_even_pd_get_type);
+
+bool oplus_even_is_typec_dcp(void)
+{
+	if (!pinfo || !pinfo->tcpc)
+		return false;
+
+	if (pinfo->pd_type == MTK_PD_CONNECT_TYPEC_ONLY_SNK &&
+	    tcpm_inquire_typec_remote_rp_curr(pinfo->tcpc) >= 1500)
+		return true;
+
+	return false;
+}
+EXPORT_SYMBOL(oplus_even_is_typec_dcp);
+
+int oplus_even_pd_setup(void)
+{
+	int pdo_5v_ma = 0, pdo_9v_ma = 0;
+	int req_mv, req_ma, vbus_mv = 0, contract_ma = 0, ret;
+
+	if (oplus_even_pd_get_type() == PD_INACTIVE)
+		return -EINVAL;
+
+	oplus_mtk_pd_find_caps(&pdo_5v_ma, &pdo_9v_ma);
+	if (tcpm_inquire_pd_contract(pinfo->tcpc, &vbus_mv, &contract_ma) != TCPM_SUCCESS)
+		vbus_mv = oplus_chg_get_charger_voltage();
+
+	if (vbus_mv > 7500) {
+		req_mv = 5000;
+		req_ma = pdo_5v_ma > 0 ? pdo_5v_ma : 2000;
+	} else if (pdo_9v_ma > 0) {
+		req_mv = 9000;
+		req_ma = pdo_9v_ma;
+	} else if (pdo_5v_ma > 0) {
+		req_mv = 5000;
+		req_ma = pdo_5v_ma;
+	} else {
+		return -EINVAL;
+	}
+
+	ret = tcpm_dpm_pd_request(pinfo->tcpc, req_mv, req_ma, NULL);
+	chg_info("pd_request %dmV %dmA (vbus=%dmV) ret=%d\n",
+		 req_mv, req_ma, vbus_mv, ret);
+
+	return (ret == TCPM_SUCCESS) ? 0 : -EIO;
+}
+EXPORT_SYMBOL(oplus_even_pd_setup);
+
 static int pd_tcp_notifier_call(struct notifier_block *nb,
 		unsigned long event, void *data)
 {
@@ -6531,7 +6627,8 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 			oplus_chg_track_record_chg_type_info();
 			pinfo->in_good_connect = true;
 			oplus_get_adapter_svid();
-			chr_err("PD_CONNECT_PE_READY_SNK_PD30 in_good_connect true\n");
+			chr_err("PD_CONNECT_PE_READY_SNK in_good_connect true\n");
+			oplus_chg_wake_update_work();
 			/* PD is ready */
 			break;
 
@@ -6544,6 +6641,7 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 			pinfo->in_good_connect = true;
 			oplus_get_adapter_svid();
 			chr_err("PD_CONNECT_PE_READY_SNK_PD30 in_good_connect true\n");
+			oplus_chg_wake_update_work();
 			/* PD30 is ready */
 			break;
 
@@ -6569,6 +6667,7 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 			mutex_unlock(&pinfo->pd_lock);
 			/* type C is ready */
 			_wake_up_charger(pinfo);
+			oplus_chg_wake_update_work();
 			break;
 		}
 		break;
@@ -6684,14 +6783,14 @@ static int oplus_charger_probe(struct platform_device *pdev)
 		if(oplus_chip->is_double_charger_support) {
 			switch(charger_ic__det_flag) {
 			case ((1 << BQ2591X) | (1 << BQ2589X)):
-				/*oplus_chip->chg_ops = &oplus_chg_bq2589x_ops;
-				oplus_chip->sub_chg_ops = &oplus_chg_bq2591x_ops; */
-				chg_err("BQ2591X ,BQ2589X charger IC currently not supported\n");
+				oplus_chip->chg_ops = &oplus_chg_bq2589x_ops;
+				oplus_chip->sub_chg_ops = &oplus_chg_bq2591x_ops;
+				chg_err("charger IC BQ2591X + BQ2589X successful\n");
 				break;
 			case ((1 << BQ2589X) | (1 << RT9471D)):
-				/*oplus_chip->chg_ops = &oplus_chg_bq2589x_ops;
-				oplus_chip->sub_chg_ops = &oplus_chg_rt9471_ops;*/
-				chg_err("BQ2589X ,RT9471D charger IC currently not supported\n");
+				oplus_chip->chg_ops = &oplus_chg_bq2589x_ops;
+				oplus_chip->sub_chg_ops = &oplus_chg_rt9471_ops;
+				chg_err("charger IC BQ2589X + RT9471D successful\n");
 				break;
 			case ((1 << SY6974) | (1 << BQ2589X)):
 				/*oplus_chip->chg_ops = &oplus_chg_bq2589x_ops;
@@ -6705,8 +6804,12 @@ static int oplus_charger_probe(struct platform_device *pdev)
 		} else {
 			switch(charger_ic__det_flag) {
 			case (1 << RT9471D):
-				/*oplus_chip->chg_ops = &oplus_chg_rt9471_ops;*/
-				chg_err("RT9471D charger IC currently not supported\n");
+				oplus_chip->chg_ops = &oplus_chg_rt9471_ops;
+				chg_err("charger IC rt9471 successful\n");
+				break;
+			case (1 << BQ2589X):
+				oplus_chip->chg_ops = &oplus_chg_bq2589x_ops;
+				chg_err("charger IC bq2589x successful\n");
 				break;
 			case (1 << SGM41512):
 				oplus_chip->chg_ops = &oplus_chg_sgm41512_ops;

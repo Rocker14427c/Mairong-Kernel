@@ -30,6 +30,7 @@
 #include <linux/types.h>
 
 #include "../oplus_charger.h"
+#include "../oplus_chg_module.h"
 #include "../oplus_gauge.h"
 #include "../oplus_vooc.h"
 #include "../voocphy/oplus_voocphy.h"
@@ -199,11 +200,13 @@ enum {
 	PN_BQ25895,
 };
 
+#if !defined(CONFIG_OPLUS_CHARGER_MTK6769R)
 enum {
 	CHARGER_NORMAL_CHG_CURVE,
 	CHARGER_FASTCHG_VOOC_AND_QCPD_CURVE,
 	CHARGER_FASTCHG_SVOOC_CURVE,
 };
+#endif
 
 enum hvdcp_type {
 	HVDCP_5V,
@@ -336,7 +339,15 @@ int bq2589x_enable_enlim(struct bq2589x *bq);
 int oplus_bq2589x_set_aicr(int current_ma);
 int oplus_bq2589x_set_ichg(int cur);
 static void bq2589x_enter_hz_work_handler(struct work_struct *work);
-static oplus_bq2589x_get_charger_subtype(void);
+static int oplus_bq2589x_get_charger_subtype(void);
+extern bool is_usb_rdy(void);
+extern void mt_usb_connect(void);
+extern void mt_usb_disconnect(void);
+extern void oplus_set_typec_cc_open(void);
+extern void oplus_set_typec_sinkonly(void);
+extern int oplus_even_pd_get_type(void);
+extern int oplus_even_pd_setup(void);
+extern bool oplus_even_is_typec_dcp(void);
 static bool bq2589x_is_dcp(struct bq2589x *bq);
 static bool bq2589x_is_hvdcp(struct bq2589x *bq);
 
@@ -380,6 +391,9 @@ static int g_bq2589x_read_reg(struct bq2589x *bq, u8 reg, u8 *data)
 	s32 ret;
 	int retry = RETRY_CNT;
 
+	if (!bq || !bq->client)
+		return -EINVAL;
+
 	ret = i2c_smbus_read_byte_data(bq->client, reg);
 
 	if (ret < 0) {
@@ -408,6 +422,9 @@ static int g_bq2589x_write_reg(struct bq2589x *bq, int reg, u8 val)
 {
 	s32 ret;
 	int retry_cnt = RETRY_CNT;
+
+	if (!bq || !bq->client)
+		return -EINVAL;
 
 	ret = i2c_smbus_write_byte_data(bq->client, reg, val);
 
@@ -1623,7 +1640,7 @@ static irqreturn_t bq2589x_irq_handler(int irq, void *data)
 				chg_debug(" not dcp.");
 			}
 
-			if (g_oplus_chip->chgic_mtk.oplus_info->hvdcp_disabled) {
+			if (0) {
 				bq->hvdcp_checked = false;
 				/*restart AICL after the BC1.2*/
 				schedule_delayed_work(&bq->bq2589x_aicr_setting_work, msecs_to_jiffies(1500));
@@ -1660,6 +1677,12 @@ static int bq2589x_register_interrupt(struct device_node *np, struct bq2589x *bq
 	int ret = 0;
 
 	bq->irq = irq_of_parse_and_map(np, 0);
+	if (!bq->irq && bq->client)
+		bq->irq = bq->client->irq;
+	if (!bq->irq) {
+		chg_err("no irq mapped for %s\n", bq->eint_name);
+		return -EINVAL;
+	}
 
 	ret = devm_request_threaded_irq(bq->dev, bq->irq, NULL,
 					bq2589x_irq_handler,
@@ -1829,8 +1852,15 @@ static bool bq2589x_is_usb(struct bq2589x *bq)
 static void determine_initial_status(struct bq2589x *bq)
 {
 	enum power_supply_type type = POWER_SUPPLY_TYPE_UNKNOWN;
-	if (bq2589x_is_hvdcp(bq)) {
+	u8 reg_val = 0;
+
+	if (bq2589x_read_byte(bq, BQ2589X_REG_0B, &reg_val) == 0)
+		bq->power_good = !!(reg_val & BQ2589X_PG_STAT_MASK);
+
+	if (bq->power_good || bq2589x_is_hvdcp(bq)) {
 		bq2589x_get_charger_type(bq, &type);
+		if (type == POWER_SUPPLY_TYPE_USB || type == POWER_SUPPLY_TYPE_USB_CDP)
+			bq->usb_connect_start = true;
 		bq2589x_inform_charger_type(bq);
 	}
 }
@@ -2353,9 +2383,9 @@ static bool oplus_usbtemp_condition(void) {
 		return false;
 	}
 }
-void oplus_chg_choose_gauge_curve(int index_curve)
+static void bq2589x_choose_gauge_curve(int index_curve)
 {
-	static last_curve_index = -1;
+	static int last_curve_index = -1;
 	int target_index_curve = -1;
 
 	if (index_curve == CHARGER_SUBTYPE_QC
@@ -2544,7 +2574,7 @@ int oplus_bq2589x_set_aicr(int current_ma)
 	bq2589x_disable_enlim(g_bq);
 
 	chg_vol = mt6357_get_vbus_voltage();
-	if (chg_vol < aicl_point_temp) {
+	if (chg_vol > 0 && chg_vol < aicl_point_temp) {
 		pr_debug("use 500 here\n");
 		goto aicl_end;
 	} else if (current_ma < 900)
@@ -2554,7 +2584,7 @@ int oplus_bq2589x_set_aicr(int current_ma)
 	bq2589x_set_input_current_limit(g_bq, usb_icl[i]);
 	msleep(90);
 	chg_vol = mt6357_get_vbus_voltage();
-	if (chg_vol < aicl_point_temp) {
+	if (chg_vol > 0 && chg_vol < aicl_point_temp) {
 		i = i - 1;
 		goto aicl_pre_step;
 	} else if (current_ma < 1200)
@@ -2564,7 +2594,7 @@ int oplus_bq2589x_set_aicr(int current_ma)
 	bq2589x_set_input_current_limit(g_bq, usb_icl[i]);
 	msleep(90);
 	chg_vol = mt6357_get_vbus_voltage();
-	if (chg_vol < aicl_point_temp) {
+	if (chg_vol > 0 && chg_vol < aicl_point_temp) {
 		i = i - 1;
 		goto aicl_pre_step;
 	}
@@ -2574,7 +2604,7 @@ int oplus_bq2589x_set_aicr(int current_ma)
 	bq2589x_set_input_current_limit(g_bq, usb_icl[i]);
 	msleep(120);
 	chg_vol = mt6357_get_vbus_voltage();
-	if (chg_vol < aicl_point_temp) {
+	if (chg_vol > 0 && chg_vol < aicl_point_temp) {
 		i = i - 2; /* We DO NOT use 1.2A here */
 		goto aicl_pre_step;
 	} else if (current_ma < 1500) {
@@ -2588,7 +2618,7 @@ int oplus_bq2589x_set_aicr(int current_ma)
 	bq2589x_set_input_current_limit(g_bq, usb_icl[i]);
 	msleep(120);
 	chg_vol = mt6357_get_vbus_voltage(); /* bq2589x_adc_read_vbus_volt(g_bq); */
-	if (chg_vol < aicl_point_temp) {
+	if (chg_vol > 0 && chg_vol < aicl_point_temp) {
 		i = i - 2; /* 1.2 */
 		goto aicl_pre_step;
 	}
@@ -2597,7 +2627,7 @@ int oplus_bq2589x_set_aicr(int current_ma)
 	aicl_point_temp = aicl_point;
 	bq2589x_set_input_current_limit(g_bq, usb_icl[i]);
 	msleep(90);
-	if (chg_vol < aicl_point_temp) {
+	if (chg_vol > 0 && chg_vol < aicl_point_temp) {
 		i =  i - 2; /* 1.5 */
 		goto aicl_pre_step;
 	} else if (current_ma < 3000)
@@ -2607,7 +2637,7 @@ int oplus_bq2589x_set_aicr(int current_ma)
 	bq2589x_set_input_current_limit(g_bq, usb_icl[i]);
 	msleep(90);
 	chg_vol = mt6357_get_vbus_voltage(); /* bq2589x_adc_read_vbus_volt(g_bq); */
-	if (chg_vol < aicl_point_temp) {
+	if (chg_vol > 0 && chg_vol < aicl_point_temp) {
 		i = i - 1;
 		goto aicl_pre_step;
 	} else if (current_ma >= 3000)
@@ -2955,13 +2985,22 @@ int oplus_bq2589x_get_charger_type(void)
 	}
 
 	bq2589x_get_charger_type(g_bq, &type);
+	if (type == POWER_SUPPLY_TYPE_UNKNOWN && g_bq->power_good &&
+	    pre_chg_type != POWER_SUPPLY_TYPE_UNKNOWN)
+		g_bq->oplus_chg_type = pre_chg_type;
+	if ((g_bq->oplus_chg_type == POWER_SUPPLY_TYPE_USB ||
+	     g_bq->oplus_chg_type == POWER_SUPPLY_TYPE_UNKNOWN) &&
+	    (oplus_even_pd_get_type() != PD_INACTIVE ||
+	     oplus_even_is_typec_dcp()))
+		return POWER_SUPPLY_TYPE_USB_DCP;
 	chg_info(" %s pre_chg_type = %d,g_bq->oplus_chg_type = %d \n ", __func__, pre_chg_type, g_bq->oplus_chg_type);
 	return g_bq->oplus_chg_type;
 }
 
+extern bool oplus_bq2589x_check_chrdet_status(void);
 static bool mt6357_get_vbus_status(void)
 {
-	return oplus_mt_get_vbus_status();
+	return oplus_bq2589x_check_chrdet_status();
 }
 int oplus_bq2589x_charger_suspend(void)
 {
@@ -3042,19 +3081,25 @@ int oplus_bq2589x_check_cc_mode(void)
 
 bool oplus_bq2589x_check_chrdet_status(void)
 {
-	if(!g_bq)
-		return 0;
+	u8 reg_val = 0;
 
-	if (oplus_voocphy_get_fastchg_commu_ing()) {
+	if (!g_bq || !g_bq->client)
+		return false;
+
+	if (oplus_voocphy_get_fastchg_commu_ing())
 		return true;
-	}
+
+	if (bq2589x_read_byte(g_bq, BQ2589X_REG_0B, &reg_val) == 0)
+		g_bq->power_good = !!(reg_val & BQ2589X_PG_STAT_MASK);
 
 	return g_bq->power_good;
 }
 
 static int oplus_bq2589x_get_charger_subtype(void)
 {
-	if ((bq2589x_is_hvdcp(g_bq) || g_bq->hvdcp_can_enabled)
+	if (oplus_even_pd_get_type() != PD_INACTIVE) {
+		return CHARGER_SUBTYPE_PD;
+	} else if ((bq2589x_is_hvdcp(g_bq) || g_bq->hvdcp_can_enabled)
 		&& (!disable_qc)) {
 		return CHARGER_SUBTYPE_QC;
 	} else {
@@ -3434,7 +3479,7 @@ static void charger_type_thread_init(void)
 
 int oplus_bq2589x_get_pd_type(void)
 {
-    return 0;
+	return oplus_even_pd_get_type();
 }
 
 #define VBUS_VOL_5V	5000
@@ -3442,8 +3487,9 @@ int oplus_bq2589x_get_pd_type(void)
 #define IBUS_VOL_2A	2000
 #define IBUS_VOL_3A	3000
 
-int oplus_bq2589x_pd_setup (void){
-    return false;
+int oplus_bq2589x_pd_setup(void)
+{
+	return oplus_even_pd_setup();
 }
 
 static void oplus_mt_power_off(void)
@@ -3492,7 +3538,7 @@ static void bq2589x_init_work_handler(struct work_struct *work)
 			if (!g_bq->is_bq2589x) {
 				bq2589x_switch_to_hvdcp(g_bq, HVDCP_9V);
 			}
-			if (!g_oplus_chip->chgic_mtk.oplus_info->hvdcp_disabled) {
+			if (1) {
 				bq2589x_enable_hvdcp(g_bq);
 				chg_info("init enable hvdcp!");
 			}
@@ -3527,11 +3573,11 @@ void oplus_chgic_rerun_bc12(void)
 	enum power_supply_type type = POWER_SUPPLY_TYPE_UNKNOWN;
 
 	if (!g_bq) {
-		chg_err("%s :g_bq is null!\n");
+		chg_err("g_bq is null!\n");
 		return;
 	}
 
-	if (!(g_oplus_chip->chgic_mtk.oplus_info->hvdcp_disabled)) {
+	if (1) {
 		/* enable hvdcp check */
 		schedule_delayed_work(&g_bq->bq2589x_hvdcp_bc12_work, 0);
 		/* get chg type */
@@ -3576,11 +3622,11 @@ struct oplus_chg_operations  oplus_chg_bq2589x_ops = {
 	.get_boot_mode = oplus_get_boot_mode,
 	.get_boot_reason = oplus_get_boot_reason,
 	.get_instant_vbatt = oplus_battery_meter_get_battery_voltage,
-	.get_rtc_soc = get_rtc_spare_oplus_fg_value,
-	.set_rtc_soc = set_rtc_spare_oplus_fg_value,
+	.get_rtc_soc = oplus_get_rtc_ui_soc,
+	.set_rtc_soc = oplus_set_rtc_ui_soc,
 	.set_power_off = oplus_mt_power_off,
-	.usb_connect = oplus_mt_usb_connect,
-	.usb_disconnect = oplus_mt_usb_disconnect,
+	.usb_connect = mt_usb_connect,
+	.usb_disconnect = mt_usb_disconnect,
 	.get_chg_current_step = oplus_bq2589x_get_chg_current_step,
 	.need_to_check_ibatt = oplus_bq2589x_need_to_check_ibatt,
 	.get_dyna_aicl_result = oplus_bq2589x_get_dyna_aicl_result,
@@ -3595,10 +3641,10 @@ struct oplus_chg_operations  oplus_chg_bq2589x_ops = {
 	.oplus_chg_set_hz_mode = bq2589x_set_hz_mode,
 	.oplus_usbtemp_monitor_condition = oplus_usbtemp_condition,
 	.get_usbtemp_volt = oplus_get_usbtemp_volt,
-	.set_typec_cc_open = oplus_mt6789_usbtemp_set_cc_open,
-	.set_typec_sinkonly = oplus_mt6789_usbtemp_set_typec_sinkonly,
+	.set_typec_cc_open = oplus_set_typec_cc_open,
+	.set_typec_sinkonly = oplus_set_typec_sinkonly,
 #ifdef CONFIG_OPLUS_CHARGER_MTK
-	.get_platform_gauge_curve = oplus_chg_choose_gauge_curve,
+	.get_platform_gauge_curve = bq2589x_choose_gauge_curve,
 #endif /* CONFIG_OPLUS_CHARGER_MTK */
 	.get_subboard_temp = oplus_force_get_subboard_temp,
 	.vooc_timeout_callback = oplus_bq2589x_vooc_timeout_callback,
@@ -3709,6 +3755,8 @@ static struct of_device_id bq2589x_charger_match_table[] = {
 	{.compatible = "ti,bq25890h", },
 	{.compatible = "ti,bq25892", },
 	{.compatible = "ti,bq25895", },
+	{.compatible = "sy6970", },
+	{.compatible = "oplus,sy6970", },
 	{},
 };
 
@@ -3877,8 +3925,12 @@ static int bq2589x_chg_init_psy(struct bq2589x *bq)
 	return IS_ERR(bq->psy) ? PTR_ERR(bq->psy) : 0;
 }
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0))
+static int bq2589x_charger_probe(struct i2c_client *client)
+#else
 static int bq2589x_charger_probe(struct i2c_client *client,
 				 const struct i2c_device_id *id)
+#endif
 {
 	struct bq2589x *bq;
 	struct device_node *node = client->dev.of_node;
@@ -3963,7 +4015,11 @@ static int bq2589x_charger_probe(struct i2c_client *client,
 		goto err_device_register;
 	}
 
-	bq2589x_register_interrupt(node, bq);
+	ret = bq2589x_register_interrupt(node, bq);
+	if (ret < 0) {
+		chg_err("failed to register interrupt. err: %d\n", ret);
+		goto err_sysfs_create;
+	}
 
 	ret = sysfs_create_group(&bq->dev->kobj, &bq2589x_attr_group);
 	if (ret) {
@@ -3979,15 +4035,14 @@ static int bq2589x_charger_probe(struct i2c_client *client,
 		bq->tcpc = tcpc_dev_get_by_name("type_c_port0");
 		if (!bq->tcpc) {
 			chr_err("%s get tcpc device type_c_port0 fail\n", __func__);
+		} else {
+			bq->pd_nb.notifier_call = pd_tcp_notifier_call;
+			ret = register_tcp_dev_notifier(bq->tcpc, &bq->pd_nb,
+						TCP_NOTIFY_TYPE_ALL);
+			if (ret < 0) {
+				pr_notice("register tcpc notifer fail\n");
+			}
 		}
-	}
-	bq->pd_nb.notifier_call = pd_tcp_notifier_call;
-	ret = register_tcp_dev_notifier(bq->tcpc, &bq->pd_nb,
-				TCP_NOTIFY_TYPE_ALL);
-	if (ret < 0) {
-		pr_notice("register tcpc notifer fail\n");
-		ret = -EINVAL;
-		goto err_register_tcp_notifier;
 	}
 
 	set_charger_ic(BQ2589X);
@@ -4006,7 +4061,6 @@ err_init:
 err_parse_dt:
 err_nodev:
 err_register_psy:
-err_register_tcp_notifier:
 	mutex_destroy(&bq->i2c_rw_lock);
 	mutex_destroy(&bq->chgdet_en_lock);
 	devm_kfree(bq->dev, bq);
@@ -4079,6 +4133,17 @@ static int bq2589x_suspend(struct i2c_client *client, pm_message_t mesg)
 #endif
 
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0))
+static void bq2589x_charger_remove(struct i2c_client *client)
+{
+	struct bq2589x *bq = i2c_get_clientdata(client);
+
+	mutex_destroy(&bq->i2c_rw_lock);
+	mutex_destroy(&bq->chgdet_en_lock);
+
+	sysfs_remove_group(&bq->dev->kobj, &bq2589x_attr_group);
+}
+#else
 static int bq2589x_charger_remove(struct i2c_client *client)
 {
 	struct bq2589x *bq = i2c_get_clientdata(client);
@@ -4090,6 +4155,7 @@ static int bq2589x_charger_remove(struct i2c_client *client)
 
 	return 0;
 }
+#endif
 
 static void bq2589x_charger_shutdown(struct i2c_client *client)
 {
@@ -4134,6 +4200,9 @@ void bq2589x_driver_exit(void)
 {
 	i2c_del_driver(&bq2589x_charger_driver);
 }
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0))
+oplus_chg_module_register(bq2589x_driver);
+#endif
 
 MODULE_DESCRIPTION("TI BQ2589X Charger Driver");
 MODULE_LICENSE("GPL v2");
